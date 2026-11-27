@@ -1,0 +1,71 @@
+name: uptime
+# Off-Railway alarm for self-hosted n8n. Every 10 minutes: GET the health webhook (main -> Redis ->
+# worker -> response). 3 failed tries over ~1 minute = DOWN: open an issue (dedupe), post to Slack,
+# and text Brody when the repo variable SMS_ON is "true". Recovery closes the issue and posts to Slack.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+permissions:
+  contents: write
+  issues: write
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe health webhook
+        id: probe
+        env:
+          URL: ${{ secrets.N8N_HEALTH_URL }}
+        run: |
+          ok=0; code=000
+          for i in 1 2 3; do
+            body=$(curl -s -m 20 -w '\n%{http_code}' "$URL" || true)
+            code=$(printf '%s' "$body" | tail -n1)
+            if [ "$code" = "200" ] && printf '%s' "$body" | grep -q '"ok":true'; then ok=1; break; fi
+            sleep 25
+          done
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"; echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "ok=$ok code=$code"
+      - name: Alert or recover
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OK: ${{ steps.probe.outputs.ok }}
+          CODE: ${{ steps.probe.outputs.code }}
+          SLACK_WEBHOOK: ${{ secrets.SLACK_WEBHOOK }}
+          HL_PIT: ${{ secrets.HL_PIT }}
+          HL_CONTACT_ID: ${{ secrets.HL_CONTACT_ID }}
+          SMS_ON: ${{ vars.SMS_ON }}
+        run: |
+          gh label create n8n-down --color B60205 --force >/dev/null 2>&1 || true
+          open=$(gh issue list --label n8n-down --state open --json number -q '.[0].number')
+          now=$(TZ=America/Los_Angeles date '+%a %b %-d %-I:%M %p PT')
+          slack() { [ -n "$SLACK_WEBHOOK" ] && curl -s -m 15 -X POST -H 'Content-Type: application/json' --data "$(jq -n --arg t "$1" '{text:$t}')" "$SLACK_WEBHOOK" >/dev/null || true; }
+          if [ "$OK" != "1" ] && [ -z "$open" ]; then
+            url=$(gh issue create --label n8n-down --title "n8n self-host DOWN since $now" --body "Health webhook failed 3 times (last HTTP $CODE). Workflows on n8n.magnetizeyourman.com are not answering. First step: Railway project n8n, check n8n-main and n8n-worker logs.")
+            msg="NEEDS YOU: self-hosted n8n is DOWN (health check failed 3x, HTTP $CODE) at $now. Ask Claude: 'n8n self-host is down'. $url"
+            slack "$msg"
+            if [ "$SMS_ON" = "true" ] && [ -n "$HL_PIT" ]; then
+              curl -s -m 20 -X POST https://services.leadconnectorhq.com/conversations/messages \
+                -H "Authorization: Bearer $HL_PIT" -H "Version: 2021-04-15" -H 'Content-Type: application/json' \
+                --data "$(jq -n --arg c "$HL_CONTACT_ID" --arg m "$msg" '{type:"SMS",contactId:$c,message:$m}')" | head -c 300; echo
+            fi
+            exit 1
+          elif [ "$OK" = "1" ] && [ -n "$open" ]; then
+            gh issue close "$open" --comment "Recovered at $now."
+            slack "FYI handled: self-hosted n8n recovered at $now (was down, issue #$open closed)."
+          elif [ "$OK" != "1" ]; then
+            echo "still down, issue #$open already open (no repeat alert)"; exit 1
+          fi
+      - name: Monthly heartbeat (keeps GitHub from pausing this schedule after 60 quiet days)
+        if: always()
+        run: |
+          if [ "$(date -u +%d%H)" = "0100" ] && [ "$(date -u +%M)" -lt 10 ]; then
+            date -u +%FT%TZ > heartbeat.txt
+            git config user.name "n8n-uptime-bot"; git config user.email "actions@users.noreply.github.com"
+            git add heartbeat.txt && git commit -m "heartbeat $(date -u +%F)" && git push
+          fi
