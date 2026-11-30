@@ -44,6 +44,9 @@ jobs:
           HL_CONTACT_ID: ${{ secrets.HL_CONTACT_ID }}
           SMS_ON: ${{ vars.SMS_ON }}
         run: |
+          # SMS switch: repo variable SMS_ON wins; else the committed file sms-on.txt (toggle: n8n-selfhost bin/uptime-sms.sh)
+          [ -z "$SMS_ON" ] && [ -f sms-on.txt ] && SMS_ON="$(tr -d '[:space:]' < sms-on.txt)"
+          echo "SMS_ON=${SMS_ON:-unset}"
           gh label create n8n-down --color B60205 --force >/dev/null 2>&1 || true
           open=$(gh issue list --label n8n-down --state open --json number -q '.[0].number')
           now=$(TZ=America/Los_Angeles date '+%a %b %-d %-I:%M %p PT')
